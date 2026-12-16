@@ -137,6 +137,10 @@ impl<'a> Cursor<'a> {
         Ok(self.array::<1>()?[0])
     }
 
+    fn rest(&self) -> &'a [u8] {
+        self.rest
+    }
+
     fn finish(&self) -> Result<()> {
         if self.rest.is_empty() {
             Ok(())
@@ -701,6 +705,130 @@ pub mod grammers {
                 .collect();
             Ok(Self {
                 home_dc: account.main_dc,
+                dc_options,
+            })
+        }
+    }
+}
+
+/// GramJS string sessions (`refs/gramjs/gramjs/sessions/StringSession.js`),
+/// the format Node integrations save. The version char is [`VERSION`] and
+/// the body is standard base64 of one DC byte, then either the Telethon
+/// layout (a four-byte IPv4 for a [`TELETHON_BODY_CHARS`] character body) or
+/// GramJS's own layout (a two-byte big-endian address length followed by the
+/// address text, or a 16-byte IPv6 when the length field exceeds 100), then
+/// a big-endian port and the auth key.
+///
+/// GramJS stores no user id and no peers, so a decoded session carries
+/// exactly what a migration needs: the DC and the key
+/// ([`StringSession::session_data`] fills the DC table from the built-in
+/// production endpoints).
+///
+/// [`TELETHON_BODY_CHARS`]: gramjs::TELETHON_BODY_CHARS
+pub mod gramjs {
+    use std::collections::HashMap;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    use base64::engine::general_purpose::STANDARD;
+
+    use super::{Cursor, Engine, dc_byte};
+    use crate::crypto::AuthKey;
+    use crate::session::dc;
+    use crate::{ConfigFailure, Error, Result};
+
+    /// The session version char `GramJS` writes and reads.
+    pub const VERSION: char = '1';
+
+    /// The body length in base64 characters at which `GramJS` switches to the
+    /// Telethon layout (`session.length == 352` in `StringSession.js`).
+    pub const TELETHON_BODY_CHARS: usize = 352;
+
+    /// One decoded GramJS string session.
+    #[derive(Debug, Clone)]
+    pub struct StringSession {
+        /// DC id (`_dcId`).
+        pub dc_id: u8,
+        /// The server address (`_serverAddress`), when the body carried one.
+        pub addr: Option<SocketAddr>,
+        /// The auth key (`_key`).
+        pub auth_key: AuthKey,
+    }
+
+    impl StringSession {
+        /// Decodes a `GramJS` string session.
+        ///
+        /// # Errors
+        /// - [`Error::QDataStreamFailed`] when the version is not
+        ///   [`VERSION`], the body is not standard base64, the address or
+        ///   port is cut short, or the body carries trailing data.
+        /// - [`Error::BadLength`] when the trailing key is not
+        ///   [`AuthKey::SIZE`] bytes.
+        pub fn decode(string: &str) -> Result<Self> {
+            let body = string
+                .strip_prefix(VERSION)
+                .ok_or(Error::QDataStreamFailed { context: None })?;
+            let bytes = STANDARD
+                .decode(body)
+                .map_err(|_| Error::QDataStreamFailed { context: None })?;
+            let mut cursor = Cursor::new(&bytes);
+            let dc_id = cursor.u8()?;
+            let addr = if body.len() == TELETHON_BODY_CHARS {
+                let ip = IpAddr::V4(Ipv4Addr::from(cursor.array::<4>()?));
+                let port = u16::from_be_bytes(cursor.array()?);
+                Some(SocketAddr::new(ip, port))
+            } else {
+                let len = usize::from(u16::from_be_bytes(cursor.array()?));
+                let raw = if len > 100 {
+                    cursor.array::<16>()?.to_vec()
+                } else {
+                    cursor.take(len)?.to_vec()
+                };
+                let text = std::str::from_utf8(&raw)
+                    .map_err(|_| Error::QDataStreamFailed { context: None })?;
+                let port = u16::from_be_bytes(cursor.array()?);
+                let ip: IpAddr = text.parse().map_err(|_| Error::QDataStreamFailed { context: None })?;
+                Some(SocketAddr::new(ip, port))
+            };
+            if cursor.rest().len() != AuthKey::SIZE {
+                return Err(Error::BadLength {
+                    what: "GramJS string session auth key",
+                    expected: AuthKey::SIZE,
+                    actual: cursor.rest().len(),
+                });
+            }
+            let auth_key = AuthKey::new(cursor.array()?);
+            cursor.finish()?;
+            Ok(Self {
+                dc_id,
+                addr,
+                auth_key,
+            })
+        }
+
+        /// The [`grammers::SessionData`] for this session: the home DC is
+        /// this DC and the DC table is the built-in production endpoints,
+        /// where only the home DC carries this session's key.
+        ///
+        /// # Errors
+        /// - [`Error::BadConfigData`] when the DC is outside the built-in
+        ///   table.
+        pub fn session_data(&self) -> Result<super::grammers::SessionData> {
+            let dc_id = dc_byte(i32::from(self.dc_id))?;
+            let dc_id = i32::from(dc_id);
+            let mut dc_options = HashMap::new();
+            for id in dc::PRODUCTION_DC_IDS {
+                let (ipv4, ipv6) = match (dc::production(id, false), dc::production(id, true)) {
+                    (Some(SocketAddr::V4(ipv4)), Some(SocketAddr::V6(ipv6))) => (ipv4, ipv6),
+                    _ => return Err(Error::BadConfigData { context: ConfigFailure::DcNotFound { dc_id } }),
+                };
+                let auth_key = (id == dc_id).then(|| self.auth_key.clone());
+                dc_options.insert(id, super::grammers::DcOption { id, ipv4, ipv6, auth_key });
+            }
+            if !dc_options.contains_key(&dc_id) {
+                return Err(Error::BadConfigData { context: ConfigFailure::DcNotFound { dc_id } });
+            }
+            Ok(super::grammers::SessionData {
+                home_dc: dc_id,
                 dc_options,
             })
         }

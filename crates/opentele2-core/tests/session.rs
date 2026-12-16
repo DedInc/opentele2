@@ -18,7 +18,8 @@ use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use opentele2_core::api::{self, Client, Versions};
 use opentele2_core::crypto::AuthKey;
 use opentele2_core::session::telethon_file::{self, SessionRows};
-use opentele2_core::session::{dc, grammers, mtcute, telethon};
+use base64::engine::general_purpose::STANDARD;
+use opentele2_core::session::{dc, gramjs, grammers, mtcute, telethon};
 use opentele2_core::tdata::TData;
 use opentele2_core::tdata::account::Account;
 use opentele2_core::tdata::mtp_config::{Environment, MtpConfig};
@@ -1739,4 +1740,88 @@ mod telethon_sqlite {
             "QDATASTREAM_FAILED"
         );
     }
+}
+
+// ---------------------------------------------------------------- gramjs
+
+fn gramjs_string(dc_id: u8, addr_text: &str, port: u16, key: &AuthKey) -> String {
+    let mut body = Vec::new();
+    body.push(dc_id);
+    body.extend_from_slice(&(addr_text.len() as u16).to_be_bytes());
+    body.extend_from_slice(addr_text.as_bytes());
+    body.extend_from_slice(&port.to_be_bytes());
+    body.extend_from_slice(key.as_bytes());
+    format!("{}{}", gramjs::VERSION, STANDARD.encode(body))
+}
+
+#[test]
+fn gramjs_layout_decodes_and_builds_grammers_data() {
+    let key = counting_key(0);
+    let session = gramjs::StringSession::decode(&gramjs_string(2, "149.154.167.51", 443, &key))
+        .expect("decode gramjs vector");
+    assert_eq!(session.dc_id, 2);
+    assert_eq!(session.addr, Some(addr("149.154.167.51:443")));
+    assert_eq!(session.auth_key.as_bytes(), key.as_bytes());
+
+    let data = session.session_data().expect("grammers data");
+    assert_eq!(data.home_dc, 2);
+    assert_eq!(data.dc_options[&2].auth_key.as_ref().map(AuthKey::as_bytes), Some(key.as_bytes()));
+    for id in dc::PRODUCTION_DC_IDS {
+        let expected = (id == 2).then_some(key.as_bytes());
+        assert_eq!(data.dc_options[&id].auth_key.as_ref().map(AuthKey::as_bytes), expected, "DC {id} key");
+    }
+}
+
+#[test]
+fn gramjs_reads_telethon_layout_bodies() {
+    let key = counting_key(7);
+    let mut body = Vec::new();
+    body.push(4);
+    body.extend_from_slice(&[149, 154, 167, 51]);
+    body.extend_from_slice(&443u16.to_be_bytes());
+    body.extend_from_slice(key.as_bytes());
+    let session = gramjs::StringSession::decode(&format!("{}{}", gramjs::VERSION, STANDARD.encode(body)))
+        .expect("decode telethon layout");
+    assert_eq!(session.dc_id, 4);
+    assert_eq!(session.addr, Some(addr("149.154.167.51:443")));
+    assert_eq!(session.auth_key.as_bytes(), key.as_bytes());
+    assert_eq!(session.session_data().expect("grammers data").home_dc, 4);
+}
+
+#[test]
+fn gramjs_malformed_inputs_are_errors() {
+    let key = counting_key(0);
+    let good = gramjs_string(2, "192.0.2.1", 443, &key);
+    assert_eq!(code_of(gramjs::StringSession::decode("")), "QDATASTREAM_FAILED");
+    let wrong_version = format!("2{}", &good[1..]);
+    assert_eq!(
+        code_of(gramjs::StringSession::decode(&wrong_version)),
+        "QDATASTREAM_FAILED"
+    );
+    let not_base64 = format!("{}{}", gramjs::VERSION, "!".repeat(64));
+    assert_eq!(
+        code_of(gramjs::StringSession::decode(&not_base64)),
+        "QDATASTREAM_FAILED"
+    );
+    let short_key = {
+        let mut body = Vec::new();
+        body.push(2);
+        body.extend_from_slice(&(9u16).to_be_bytes());
+        body.extend_from_slice(b"192.0.2.1");
+        body.extend_from_slice(&443u16.to_be_bytes());
+        body.extend_from_slice(&[0u8; 8]);
+        format!("{}{}", gramjs::VERSION, STANDARD.encode(body))
+    };
+    assert_eq!(code_of(gramjs::StringSession::decode(&short_key)), "BAD_LENGTH");
+    let trailing = format!("{}A", good);
+    assert_eq!(code_of(gramjs::StringSession::decode(&trailing)), "QDATASTREAM_FAILED");
+    let unknown_dc = gramjs::StringSession {
+        dc_id: 9,
+        addr: Some(addr("192.0.2.1:443")),
+        auth_key: key,
+    };
+    assert_eq!(
+        code_of(unknown_dc.session_data()),
+        "TDATA_BAD_CONFIG_DATA"
+    );
 }
