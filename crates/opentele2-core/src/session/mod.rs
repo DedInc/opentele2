@@ -22,7 +22,7 @@
 mod codecs;
 pub mod telethon_file;
 
-pub use codecs::{grammers, mtcute, telethon};
+pub use codecs::{gramjs, grammers, mtcute, telethon};
 
 /// The built-in DC options (`BuiltInDc`) and the endpoint choice of the
 /// Telethon conversion.
